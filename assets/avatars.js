@@ -262,13 +262,16 @@
 
   // Who does what at a station, in which frame and where: [across, along] around its middle as in formation(). Only a team at
   // work on its station works the way its phase says; running between stations or done, it is a team on its own.
-  function crew(L, slot, at, tick, still) {
+  // `moment` is the lane's own place in every movement, a share of it from beat(): teams side by side are not in step, and
+  // a synchro team's athletes stay in step with each other.
+  function crew(L, slot, at, tick, still, moment) {
     var w = slot < L.n && !at.moving && at.anim === L.anims[slot] && L.size > 1 ? L.works[slot] : FREE_WORK;
     var mv = ANIMS[at.anim], people = [], i;
-    function frame(m, k) { return still ? m.still : (tick + k * (m.N >> 2)) % m.N; }
+    function own(m) { return tick + Math.floor((moment || 0) * m.N); }
+    function frame(m, k) { return still ? m.still : (own(m) + k * (m.N >> 2)) % m.N; }
     if (w.work === "TURNS") {
       // The one whose turn it is works in the middle; the rest wait at the side, each in a place of their own.
-      var turn = still ? 0 : Math.floor(tick / mv.N) % L.size, aside = beside(L, L.size, L.tight ? 20 : 26, 16);
+      var turn = still ? 0 : Math.floor(own(mv) / mv.N) % L.size, aside = beside(L, L.size, L.tight ? 20 : 26, 16);
       for (i = 0; i < L.size; i++) {
         people.push(i === turn ? { anim: at.anim, f: frame(mv, 0), x: 0, z: 0 } : { anim: "rest", f: frame(ANIMS.rest, i), x: aside[i][0], z: aside[i][1] });
       }
@@ -302,6 +305,15 @@
     for (i = 0; i < L.size; i++) people.push({ anim: at.anim, f: frame(mv, sync ? 0 : i), x: spots[i][0], z: spots[i][1] });
     return { sync: sync, ring: sync ? ringOf(people, L) : null, people: people };
   }
+
+  // The share of every movement lane `i` of `lanes` is ahead by: evenly apart, so no two lanes share a pose while a movement
+  // has a frame for each, and in a shuffled order, so neighbours are not a wave across the track.
+  function beat(i, lanes) {
+    var step = Math.max(1, Math.round(lanes * 0.618));
+    while (gcd(step, lanes) > 1) step++;
+    return ((i * step) % lanes + 0.5) / lanes;
+  }
+  function gcd(a, b) { return b ? gcd(b, a % b) : a; }
 
   // `count` places in two files, one each side of the middle, `x` out.
   function beside(L, count, x, deep) {
@@ -2072,12 +2084,31 @@
   // What a loop of that many athletes holds in the cache.
   function need(athletes) { return athletes * Math.ceil(CYCLE / trackStride(athletes)) * SPRITE; }
 
-  // Every frame of a team or two, and fewer distinct frames the more athletes in view: a cache smaller than one loop would
+  // Every frame while a loop of everybody in view fits, and fewer the more athletes: a cache smaller than one loop would
   // bake for ever. The margin is the sprites of the teams just gone out of view, and the equipment.
-  function trackStride(athletes) {
-    var stride = athletes <= 8 ? 1 : 2;
-    while (stride < 16 && athletes * Math.ceil(CYCLE / stride) * SPRITE > MEMORY * 0.8) stride *= 2;
+  function trackStride(athletes) { return loopStride(athletes, athletes * CYCLE); }
+
+  function loopStride(athletes, frames) {
+    var stride = 1;
+    while (stride < 16 && (frames / stride + athletes) * SPRITE > MEMORY * 0.8) stride *= 2;
     return stride;
+  }
+
+  // How many athletes in view do each movement, to every second, fourth... pose of each: while a loop of everybody does not
+  // fit, the longest movement left gives up half its poses, so one team on a long movement leaves the rest every pose.
+  function strides(counts) {
+    var of = {}, spare = MEMORY * 0.8 / SPRITE, ids = Object.keys(counts);
+    function cost(id) { return counts[id] * (ANIMS[id].N / of[id] + 1); }
+    ids.forEach(function (id) { of[id] = 1; });
+    for (;;) {
+      var total = 0, worst = null;
+      ids.forEach(function (id) {
+        total += cost(id);
+        if (of[id] < 16 && (!worst || ANIMS[id].N / of[id] > ANIMS[worst].N / of[worst])) worst = id;
+      });
+      if (total <= spare || !worst) return of;
+      of[worst] *= 2;
+    }
   }
 
   var cache = new Lru(MEMORY);
@@ -2099,6 +2130,8 @@
     start();
   }) : null;
 
+  var SPENT = { left: function () { return 0; } };
+
   function baked(key, budget, fill) {
     var hit = cache.get(key);
     if (hit) return hit.value;
@@ -2110,7 +2143,7 @@
     return made;
   }
 
-  // A sprite says which animation it is a frame of, so a lane never shows a teammate's last pose of another one.
+  // A sprite says which animation and frame it is, so a lane never shows a teammate's last pose of another one.
   function athlete(mvId, at, v, tc, budget, back) {
     var made = baked([styleId, mvId, at, v.woman ? 1 : 0, v.skin, v.hair, v.cut, v.n, tc, back ? "b" : ""].join(":"), budget, function () {
       var sty = STYLES[styleId], mv = ANIMS[mvId], g = v.woman ? 1 : 0, P = poseOf(sty, g, mv, at);
@@ -2121,7 +2154,10 @@
         turned = false;
       }
     });
-    if (made) made.anim = mvId;
+    if (made) {
+      made.anim = mvId;
+      made.at = at;
+    }
     return made;
   }
 
@@ -2285,13 +2321,15 @@
   function add3(list, e, x, z, bias) { if (e) list.push({ e: e, x: x, z: z, depth: x + z + (bias || 0) }); }
 
   function team(list, L, one, x, budget, stride, tick, hung) {
-    var people = (one.crew || crew(L, one.state.p.slot, one.at, tick, still)).people, whole = true;
+    var people = (one.crew || crew(L, one.state.p.slot, one.at, tick, still, one.beat)).people, whole = true;
     // A team doing one animation keeps a pose it has while the next bakes, as it always did; one doing several shows none.
     var mixed = people.some(function (p) { return p.anim !== one.at.anim; });
     one.team.forEach(function (who, i) {
       var p = people[i], f = p.f;
-      if (!still) f -= f % stride;
+      if (!still) f -= f % stride(p.anim);
       var e = athlete(p.anim, f, who, one.tc, budget, one.at.back);
+      // While every pose bakes, the one before it every second frame keeps the athlete moving instead of frozen.
+      if (!e && f % 2) e = athlete(p.anim, f - 1, who, one.tc, SPENT, one.at.back);
       if (e) one.last[i] = e;
       else whole = false;
       // A hanging pose kept while a run bakes would carry its metre of bar away from the rig.
@@ -2385,11 +2423,14 @@
       one.on = p[0] > -reach && p[0] < o.w + reach && p[1] > -reach && p[1] < o.h + reach;
       if (one.on) sc.shown++;
     });
-    stride = Math.max(quick ? 2 : 1, stride, trackStride(athletesShown()));
+    sc.doing = {};
     sc.lanes.forEach(function (one) {
-      one.crew = crew(L, one.state.p.slot, one.at, tick, still);
+      one.crew = crew(L, one.state.p.slot, one.at, tick, still, one.beat);
       one.ring = null;
+      if (one.on) one.crew.people.forEach(function (p) { sc.doing[p.anim] = (sc.doing[p.anim] || 0) + 1; });
     });
+    var least = Math.max(quick ? 2 : 1, stride), plan = strides(inView());
+    stride = function (anim) { return Math.max(least, plan[anim] || 1); };
     sc.lanes.forEach(function (one, i) { floor(o, v, L, one, laneX(L, i), near); });
     if (!near) {
       // Too small to read on every lane: once, larger, on the floor in front of the nearest one.
@@ -2416,9 +2457,13 @@
     return true;
   }
 
-  function athletesShown() {
-    var all = 0;
-    scenes.forEach(function (sc) { if (visible(sc.canvas)) all += sc.shown * sc.L.size; });
+  // How many athletes do each movement on every scene in sight, as each was last drawn.
+  function inView() {
+    var all = {};
+    scenes.forEach(function (sc) {
+      if (!visible(sc.canvas) || !sc.doing) return;
+      Object.keys(sc.doing).forEach(function (id) { all[id] = (all[id] || 0) + sc.doing[id]; });
+    });
     return all;
   }
 
@@ -2797,7 +2842,7 @@
   function introduce(sc, budget, tick) {
     sc.lanes.forEach(function (one) {
       if (one.on === false) return;
-      var people = crew(sc.L, one.state.p.slot, one.at, tick, still).people;
+      var people = crew(sc.L, one.state.p.slot, one.at, tick, still, one.beat).people;
       var mixed = people.some(function (p) { return p.anim !== one.at.anim; });
       one.team.forEach(function (who, i) {
         var anim = people[i].anim;
@@ -2878,7 +2923,15 @@
     if (timer !== null || document.hidden || level >= LEVELS || !scenes.size) return;
     var whole = true;
     scenes.forEach(function (sc) { if (!sc.whole) whole = false; });
-    timer = setTimeout(loop, still ? (whole ? 500 : 60) : (1000 / FPS) * keeps(level).stride);
+    if (still) {
+      timer = setTimeout(loop, whole ? 500 : 60);
+      return;
+    }
+    // On the clock's own tick, not a tick after the last frame: that one drifts by each frame's cost and the timer's lateness,
+    // and a pose stays a screen refresh more or less than the one before.
+    var now = Date.now(), stride = keeps(level).stride, next = (Math.floor(now * FPS / 1000 / stride) + 1) * stride;
+    // A millisecond past it, so the tick step() reads from the clock is the new one.
+    timer = setTimeout(loop, Math.ceil(next * 1000 / FPS) + 1 - now);
   }
 
   document.addEventListener("visibilitychange", function () {
@@ -2933,14 +2986,14 @@
       sc.lanes.forEach(function (one) { known.set(one.id, one); });
       sc.L = layout(h.heat, h.lanes.length);
       sc.still = null;
-      sc.lanes = h.lanes.map(function (lane) {
+      sc.lanes = h.lanes.map(function (lane, i) {
         var old = known.get(lane.id), state = advance(old ? old.state : null, place(lane, sc.L, now), now, sc.L);
         var held = lane.place || null, before = old && old.place;
         return {
           id: lane.id, lane: lane.lane, name: lane.name, src: lane, state: state, at: spot(state, sc.L, now), last: old ? old.last : [],
           place: held, popped: !before || !held ? 0 : before.n === held.n ? old.popped : now,
           team: teamOf(h.heat, lane.id).map(function (who, i) { return assign({ n: i % 4 }, who); }),
-          tc: LANE_COLOURS.indexOf(colourOf(lane.lane)), on: old ? old.on : undefined,
+          tc: LANE_COLOURS.indexOf(colourOf(lane.lane)), on: old ? old.on : undefined, beat: beat(i, h.lanes.length),
         };
       });
       if (sc.map.mode === "follow" && !sc.lanes.some(function (one) { return one.id === sc.map.id; })) home(h.key);
@@ -2974,6 +3027,8 @@
       return {
         lane: one.lane, slot: one.state.p.slot, round: one.state.p.round, anim: one.at.anim, moving: one.at.moving, back: !!one.at.back,
         tag: one.tag || "", sync: !!(one.crew && one.crew.sync), z: one.at.z, ring: one.ring || null,
+        poses: one.crew ? one.crew.people.map(function (p) { return p.f; }) : [],
+        drawn: one.last.map(function (e) { return e ? e.at : null; }),
       };
     });
   }
@@ -3005,6 +3060,7 @@
     spot: spot,
     formation: formation,
     crew: crew,
+    beat: beat,
     rigs: rigs,
     rigGaps: rigGaps,
     holdOf: holdOf,
@@ -3021,6 +3077,7 @@
     edges: edges,
     keeps: keeps,
     trackStride: trackStride,
+    strides: strides,
     need: need,
     degrade: degrade,
     Lru: Lru,
